@@ -15,6 +15,7 @@ Uso:
 import sys
 import io
 import os
+import shutil
 import json
 import time
 import argparse
@@ -33,9 +34,54 @@ ANEXO       = "DCA-Anexo I-C"
 ANOS        = list(range(2019, 2026))
 OUTPUT_DIR  = os.path.join(os.path.dirname(os.path.abspath(__file__)), "DCAs")
 CHECKPOINT  = os.path.join(OUTPUT_DIR, "_checkpoint.json")
-DELAY            = 1.1   # segundos entre requisições (rate limit: 1 req/s)
+FALHAS      = os.path.join(OUTPUT_DIR, "_falhas.json")
+INTERVALO_MIN    = 1.05  # segundos entre os INÍCIOS de duas requisições (rate limit: 1 req/s)
+DELAY            = 1.1   # segundos de espera extra entre retentativas após erro
 MAX_RETRIES      = 3     # tentativas em caso de erro HTTP
 INTERVALO_STATUS = 20    # minutos entre relatórios de progresso automáticos
+
+_ultima_requisicao = 0.0
+
+# Pares (ente, ano) cuja requisição não completou após MAX_RETRIES. Sem esse
+# registro, um erro de rede é indistinguível de "o ente não declarou": ambos
+# resultam em zero linhas no CSV. Persistido em _falhas.json para reextração.
+_falhas: list[dict] = []
+
+
+def registrar_falha(id_ente: int, ano: int, erro: str) -> None:
+    _falhas.append({"cod_ibge": id_ente, "exercicio": ano, "erro": erro})
+    try:
+        with open(FALHAS, "w", encoding="utf-8") as f:
+            json.dump(_falhas, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass  # nunca interromper a extração por causa do log de falhas
+
+
+def carregar_falhas() -> None:
+    """Preserva as falhas de execuções anteriores (o watchdog reinicia o script)."""
+    global _falhas
+    if os.path.exists(FALHAS):
+        try:
+            with open(FALHAS, encoding="utf-8") as f:
+                _falhas = json.load(f)
+        except Exception:
+            _falhas = []
+
+
+def aguardar_vez() -> None:
+    """Espaça as requisições respeitando o limite da API.
+
+    Dorme apenas o tempo que falta para completar INTERVALO_MIN desde o início
+    da requisição anterior. Como o tempo de resposta já conta como espaçamento,
+    isso mantém a taxa logo abaixo de 1 req/s sem desperdiçar folga — um
+    `sleep` fixo após cada resposta somava ao tempo de rede e derrubava a taxa
+    efetiva para ~0,5 req/s.
+    """
+    global _ultima_requisicao
+    espera = INTERVALO_MIN - (time.monotonic() - _ultima_requisicao)
+    if espera > 0:
+        time.sleep(espera)
+    _ultima_requisicao = time.monotonic()
 
 
 # ---------------------------------------------------------------------------
@@ -52,6 +98,41 @@ def salvar_checkpoint(cp: dict) -> None:
     cp["ultima_atualizacao"] = datetime.now().isoformat()
     with open(CHECKPOINT, "w", encoding="utf-8") as f:
         json.dump(cp, f, ensure_ascii=False, indent=2)
+
+
+def arquivar_dados_antigos() -> None:
+    """Renomeia a pasta DCAs/ para 'DCAs (Dados Antigos - DD-MM-AA)' usando a
+    data de início registrada no checkpoint. Se não houver checkpoint ou CSVs,
+    não faz nada. Chamada apenas com --reiniciar."""
+    if not os.path.isdir(OUTPUT_DIR):
+        return
+    csvs = [f for f in os.listdir(OUTPUT_DIR) if f.endswith(".csv")]
+    if not csvs:
+        return
+
+    data_str = "data-desconhecida"
+    if os.path.exists(CHECKPOINT):
+        try:
+            with open(CHECKPOINT, encoding="utf-8") as f:
+                cp = json.load(f)
+            inicio = datetime.fromisoformat(cp.get("inicio", ""))
+            data_str = inicio.strftime("%d-%m-%y")
+        except Exception:
+            pass
+
+    pasta_pai = os.path.dirname(OUTPUT_DIR)
+    nome_arquivo = f"DCAs (Dados Antigos - {data_str})"
+    destino = os.path.join(pasta_pai, nome_arquivo)
+
+    # Garante nome único se a pasta destino já existir
+    sufixo = 1
+    destino_final = destino
+    while os.path.exists(destino_final):
+        destino_final = f"{destino} ({sufixo})"
+        sufixo += 1
+
+    shutil.move(OUTPUT_DIR, destino_final)
+    print(f"Dados anteriores arquivados em: {os.path.basename(destino_final)}")
 
 
 def caminho_estados() -> str:
@@ -77,6 +158,7 @@ def buscar_entes() -> pd.DataFrame:
     url = BASE_URL + "entes"
     todos = []
     while url:
+        aguardar_vez()
         r = requests.get(url, timeout=30)
         r.raise_for_status()
         dados = r.json()
@@ -84,8 +166,6 @@ def buscar_entes() -> pd.DataFrame:
         links = dados.get("links", [])
         next_url = next((lk["href"] for lk in links if lk.get("rel") == "next"), None)
         url = next_url if dados.get("hasMore") else None
-        if url:
-            time.sleep(DELAY)
     return pd.DataFrame(todos)
 
 
@@ -98,16 +178,20 @@ def buscar_dca(id_ente: int, ano: int) -> list[dict]:
     while url:
         for tentativa in range(1, MAX_RETRIES + 1):
             try:
+                aguardar_vez()
                 r = requests.get(url, params=params, timeout=30)
                 r.raise_for_status()
                 dados = r.json()
                 break
             except Exception as e:
                 if tentativa == MAX_RETRIES:
-                    print(f"      ERRO após {MAX_RETRIES} tentativas: {e}")
+                    print(f"      ERRO após {MAX_RETRIES} tentativas "
+                          f"(ente {id_ente}, ano {ano}): {e}")
+                    registrar_falha(id_ente, ano, str(e))
                     return registros
                 time.sleep(DELAY * tentativa)
         else:
+            registrar_falha(id_ente, ano, "retentativas esgotadas")
             return registros
 
         registros.extend(dados.get("items", []))
@@ -115,8 +199,6 @@ def buscar_dca(id_ente: int, ano: int) -> list[dict]:
         next_url = next((lk["href"] for lk in links if lk.get("rel") == "next"), None)
         url = next_url if dados.get("hasMore") else None
         params = {}  # já embutido no next_url
-        if url:
-            time.sleep(DELAY)
 
     return registros
 
@@ -128,7 +210,6 @@ def processar_ente(id_ente: int, nome: str, caminho: str) -> int:
     """Busca todos os anos de um ente e salva no CSV indicado. Retorna total de registros."""
     todos = []
     for ano in ANOS:
-        time.sleep(DELAY)
         registros = buscar_dca(id_ente, ano)
         todos.extend(registros)
     if todos:
@@ -143,9 +224,15 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--apenas-estados", action="store_true",
                         help="Extrai somente os estados (ignora municípios)")
+    parser.add_argument("--reiniciar", action="store_true",
+                        help="Arquiva os dados anteriores e começa extração do zero")
     args = parser.parse_args()
 
+    if args.reiniciar:
+        arquivar_dados_antigos()
+
     os.makedirs(OUTPUT_DIR, exist_ok=True)
+    carregar_falhas()
     cp = carregar_checkpoint()
     concluidos = set(cp["concluidos"])
 
@@ -255,7 +342,7 @@ def main():
 
 def _estimar_horas(municipios: pd.DataFrame, concluidos: set) -> str:
     pendentes = len([r for r in municipios.itertuples() if int(r.cod_ibge) not in concluidos])
-    segundos  = pendentes * len(ANOS) * DELAY
+    segundos  = pendentes * len(ANOS) * INTERVALO_MIN
     horas     = int(segundos // 3600)
     minutos   = int((segundos % 3600) // 60)
     return f"~{horas}h {minutos}min ({pendentes} municípios pendentes)"
@@ -307,6 +394,11 @@ def _imprimir_resumo(inicio: datetime, entes: int, registros: int) -> None:
     print(f"  Registros salvos nesta execução  : {registros:,}")
     print(f"  Tempo decorrido                  : {h:02d}h {m:02d}min {s:02d}s")
     print(f"  Arquivos em: {OUTPUT_DIR}")
+    if _falhas:
+        print(f"  ATENÇÃO — requisições falhas     : {len(_falhas)} "
+              f"(ver {os.path.basename(FALHAS)}; reextrair antes de agregar)")
+    else:
+        print(f"  Requisições falhas               : nenhuma")
     print(f"{'='*60}")
 
 

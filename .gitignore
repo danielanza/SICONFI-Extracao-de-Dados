@@ -1,2 +1,12 @@
 __pycache__/
+
+# CSVs brutos da extração corrente (~1 GB, recriados pela extração)
 DCAs/
+
+# Histórico local das compilações anteriores
+# (o histórico versionado fica nas tags do git)
+Siconfi Compilado(Antigos)/
+
+# Logs e relatórios recriados a cada execução
+_log_*.txt
+_validacao_vazios.csv

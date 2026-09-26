@@ -36,8 +36,15 @@ SICONFI - Extração de Dados/
 │   ├── Municipios_AL_DCA_AnexoIC_2019_2025.csv
 │   └── ... (27 arquivos de municípios)
 │
+├── Siconfi Compilado(Antigos)/                       # Histórico das compilações
+│   ├── SICONFI_DCA_Receitas_2019_2025 (DD-MM-AA).xlsx    # uma por extração
+│   ├── Comparativo_SICONFI (DD-MM-AA) x (DD-MM-AA).xlsx  # comparativo entre duas versões
+│   └── Resumo_extracao (DD-MM-AA).csv                    # contagem de linhas por (ente, ano)
+│
 ├── extrator_dca_siconfi.py                          # Script de extração completa (todos os entes)
+├── validar_extracao_siconfi.py                      # Valida a extração antes de agregar
 ├── agregador_receitas_siconfi.py                    # Script de agregação de contas de receita
+├── comparar_versoes_siconfi.py                      # Compara duas versões da agregação
 ├── SICONFI_DCA_Receitas_2019_2025.xlsx              # Excel com abas SICONFI e SICONFI_BRUTO
 ├── Contas de Receitas da DCA.docx                   # Regras de cod_conta para a aba SICONFI_BRUTO
 ├── Regra - Definição das Receitas dos Coeficientes.docx  # Regras de cálculo para a aba SICONFI
@@ -66,15 +73,103 @@ Não é necessário instalar pacotes adicionais para os scripts de extração.
 "C:\Users\danie\anaconda3\python.exe" extrator_dca_siconfi.py
 ```
 
-**Estimativa de tempo total**: ~12 horas (estados ~7 min + ~5570 municípios × 7 anos a 1 req/s).
+**Estimativa de tempo total**: ~11h30 (estados ~4 min + ~5570 municípios × 7 anos a ~0,95 req/s, medidos em 7,5 s/ente).
 
 O script suporta **retomada automática**: se interrompido, basta rodar novamente. O arquivo `DCAs/_checkpoint.json` registra os entes já concluídos e o script os pula automaticamente.
 
-Para extrair apenas os estados (rápido, ~7 min):
+Para extrair apenas os estados (rápido, ~4 min):
 
 ```bash
 "C:\Users\danie\anaconda3\python.exe" extrator_dca_siconfi.py --apenas-estados
 ```
+
+---
+
+## Ciclo de Atualização Periódica
+
+Entes retificam DCAs já entregues e entregam declarações em atraso, então a base é
+reextraída periodicamente. Extrações feitas: **05-06-2026**, **08-09-2026**, **25-09-2026**.
+
+Ordem das etapas:
+
+```bash
+# 1. Arquivar a versão atual da agregação no histórico, renomeada com a data:
+#    Siconfi Compilado(Antigos)/SICONFI_DCA_Receitas_2019_2025 (DD-MM-AA).xlsx
+
+# 2. Começar a extração do zero. O --reiniciar move DCAs/ para
+#    "DCAs (Dados Antigos - DD-MM-AA)"; apague essa pasta depois de validar.
+"C:\Users\danie\anaconda3\python.exe" extrator_dca_siconfi.py --reiniciar
+
+# 3. Validar ANTES de agregar — reconsulta a API em todo par (ente, ano) vazio
+"C:\Users\danie\anaconda3\python.exe" validar_extracao_siconfi.py
+"C:\Users\danie\anaconda3\python.exe" validar_extracao_siconfi.py --corrigir    # se a etapa 2 apontar falhas
+
+# 4. Agregar (sobrescreve SICONFI_DCA_Receitas_2019_2025.xlsx)
+"C:\Users\danie\anaconda3\python.exe" agregador_receitas_siconfi.py
+
+# 5. Comparar com a versão anterior (grava no histórico)
+"C:\Users\danie\anaconda3\python.exe" comparar_versoes_siconfi.py
+```
+
+> **Importante:** a etapa 3 consulta a API e divide o limite de 1 req/s com o
+> extrator. Não rode as duas em paralelo — use `--apenas-estrutural` para uma
+> checagem parcial enquanto a extração ainda roda.
+
+### O que se guarda entre rodadas
+
+Os CSVs brutos históricos **não** são preservados — cada extração ocupa ~1 GB e só
+a atual fica em `DCAs/`. O que se guarda é o histórico das compilações, em
+`Siconfi Compilado(Antigos)/`.
+
+Isso criaria um ponto cego: a etapa 1 da validação compara o volume de linhas por
+`(ente, ano)` contra a extração anterior, e foi ela que detectou Mogi das Cruzes
+perdendo três exercícios em 25-09-2026. Para não perder essa checagem, a validação
+grava `Resumo_extracao (DD-MM-AA).csv` ao final de cada rodada — apenas a contagem
+de linhas por `(ente, ano)`, ~680 KB em vez de 1 GB. A etapa 1 usa esse resumo como
+baseline quando não há pasta bruta anterior.
+
+| Artefato | Guardado? | Tamanho |
+|----------|-----------|---------|
+| `DCAs/` da rodada atual | sim | ~1 GB |
+| `DCAs (Dados Antigos - ...)` | **não** — apagar após validar | ~1 GB cada |
+| `SICONFI_DCA_Receitas_2019_2025 (DD-MM-AA).xlsx` | sim | ~7 MB |
+| `Comparativo_SICONFI (...) x (...).xlsx` | sim | ~15 KB |
+| `Resumo_extracao (DD-MM-AA).csv` | sim | ~680 KB |
+
+O watchdog protege contra a queda do extrator, mas não contra a queda dele próprio:
+se a sessão que o lançou terminar, ele morre. O checkpoint garante retomada sem
+perda — basta relançar.
+
+### `validar_extracao_siconfi.py`
+
+Um ente sem linhas no CSV pode não ter declarado ao SICONFI (vazio legítimo, deve
+ficar vazio na tabela final) ou a requisição pode ter falhado (o dado existe e não
+foi baixado). Os dois casos produzem zero linhas, então são indistinguíveis olhando
+só o resultado — e **comparar com a extração anterior não resolve**: se o ente já
+era vazio antes e a extração falha agora, os cenários ficam idênticos.
+
+A única prova é reconsultar a API em cada par (ente, ano) vazio. São ~170 de 39.179,
+o que torna a conferência exaustiva viável em ~4 min.
+
+| Etapa | O que faz |
+|-------|-----------|
+| 1 | Comparação estrutural com a extração anterior: entes que sumiram, pares que zeraram, quedas > 50% no volume de linhas |
+| 2 | Reconsulta na API de **todos** os pares vazios — separa vazio legítimo de falha |
+| 3 | Com `--corrigir`: reextrai os pares em que a API tem dado e a extração não |
+
+Na extração de 08-09-2026 essa conferência pegou 2 falhas reais (Araruna/PB 2025 e
+Passo de Camaragibe/AL 2022) que **não** apareceram em `_falhas.json`: a API
+respondeu HTTP 200 com zero itens de forma intermitente, sem erro nenhum.
+
+### `comparar_versoes_siconfi.py`
+
+Compara a aba SICONFI de duas versões da agregação por `(ANO, COD_IBGE)`. Sem
+argumentos, compara a planilha atual com a mais recente do histórico. Saída em
+`Siconfi Compilado(Antigos)/`, com abas de resumo por métrica, por ano, o
+detalhamento dos valores alterados e as linhas que apareceram ou sumiram.
+
+Critério de "alterado": diferença acima de 1 centavo **ou** o dado ter aparecido ou
+desaparecido — célula vazia significa "não declarou", não zero.
 
 ---
 
@@ -189,6 +284,13 @@ Cada métrica desdobra em 4 sufixos:
 6. Paginação automática via campo `hasMore` + link `next` da resposta JSON
 7. Retentativas automáticas (até 3×) em caso de erro HTTP
 8. Checkpoint salvo em `DCAs/_checkpoint.json` após cada ente concluído
+9. Requisições que falham após as 3 tentativas são registradas em `DCAs/_falhas.json` com ente, ano e mensagem de erro
+
+
+**Distinção entre "vazio" e "falhou"** — um ente pode não ter dado no SICONFI (vazio legítimo, deve permanecer vazio na tabela final) ou a requisição pode ter falhado (dado existe, mas não foi baixado). Nos dois casos o CSV fica sem linhas, então os cenários são indistinguíveis olhando só o resultado. Por isso:
+
+- o extrator grava `DCAs/_falhas.json` com todo par (ente, ano) cuja requisição não completou — o arquivo é preservado entre reinícios do watchdog;
+- antes de agregar, cada par (ente, ano) que ficou vazio é **reconsultado na API**. Só permanece vazio o que a própria API confirmar como vazio. Comparar com a extração anterior não basta: se o ente já era vazio antes e a extração falha agora, os dois casos ficam idênticos.
 
 **Argumentos:**
 - `--apenas-estados`: extrai somente os 27 estados (ignora municípios)
@@ -200,7 +302,8 @@ Cada métrica desdobra em 4 sufixos:
 ```python
 ANEXO            = "DCA-Anexo I-C"        # Anexo a extrair
 ANOS             = list(range(2019, 2026)) # 2019 a 2025 inclusive
-DELAY            = 1.1                     # segundos entre requisições
+INTERVALO_MIN    = 1.05                    # segundos entre INÍCIOS de requisições
+DELAY            = 1.1                     # espera extra entre retentativas após erro
 MAX_RETRIES      = 3                       # tentativas em caso de erro
 INTERVALO_STATUS = 20                      # minutos entre relatórios de progresso
 ```
@@ -285,3 +388,8 @@ A aba **SICONFI** resume a SICONFI_BRUTO em **6 métricas finais** (10 colunas n
 | 2026-05-19 | 0.4.1 | Aplicação de `abs()` em todos os valores de coluna antes dos cálculos da aba SICONFI. Corrige entes que registraram deduções com sinal negativo indevidamente, garantindo que `BRUTO − DEDUCOES` sempre resulte em valor igual ou menor ao BRUTO. |
 | 2026-05-19 | 0.4.2 | Correção crítica na função `ler_csvs`: conversão explícita de `cod_ibge`, `exercicio` e `valor` para numérico após leitura. 8 CSVs (PI, PR, RJ, RN, RO, RS, SP, TO) tinham linhas corrompidas que faziam o pandas interpretar `cod_ibge` como texto, excluindo ~13.950 linhas de municípios da agregação. SICONFI_BRUTO passa de 24.566 para 38.516 linhas. |
 | 2026-05-19 | 0.4.3 | Correção de duplicatas nos CSVs: interrupções durante a extração faziam alguns municípios serem gravados 2–3× no CSV (dados escritos antes do checkpoint ser atualizado). Adicionado `drop_duplicates` por `(exercicio, cod_ibge, cod_conta, coluna)` em `ler_csvs`. Removidos 48.702 registros duplicados; ISS_BRUTO de SP 2019 corrigido de R$ 51,4 bi para R$ 17,1 bi. |
+| 2026-09-08 | 0.4.4 | Correções no `watchdog_siconfi.ps1`: `$DIR` estava fixo no caminho antigo `D:\Claude - Projetos\...` (passou a usar `$PSScriptRoot`) e `Get-Content $CHECKPOINT | ConvertFrom-Json` falhava no PowerShell 5.1 por enviar o JSON linha a linha — como o `catch` devolve 0, o watchdog nunca detectaria a conclusão e reiniciaria o extrator indefinidamente (corrigido com `-Raw`). Script reescrito em ASCII com CRLF e BOM UTF-8: sem BOM o PS 5.1 lê o arquivo como ANSI e o travessão `—` vira uma aspa tipográfica que o parser trata como delimitador de string. |
+| 2026-09-08 | 0.5.0 | Controle de taxa por intervalo mínimo entre requisições (`aguardar_vez`, `INTERVALO_MIN = 1.05`). O `time.sleep(DELAY)` fixo era aplicado **depois** de cada resposta e somava ao tempo de rede (~1 s), derrubando a taxa efetiva para ~0,48 req/s — metade da folga permitida. Agora o script dorme apenas o tempo restante desde o início da requisição anterior, sustentando ~0,95 req/s. Tempo por ente caiu de 14,3 s para 7,5 s e a extração completa de ~22 h para ~11h30. |
+| 2026-09-08 | 0.5.1 | Registro explícito de falhas de requisição em `DCAs/_falhas.json` (ente, ano e erro), preservado entre reinícios do watchdog. Antes, uma requisição que esgotava as 3 tentativas devolvia lista vazia e o ente era marcado como concluído no checkpoint — indistinguível de um ente que legitimamente não declarou ao SICONFI. Conferência dos vazios contra a API passa a ser etapa obrigatória antes da agregação. |
+| 2026-09-25 | 0.6.0 | Pasta `Siconfi Compilado(Antigos)/` para o histórico das versões de agregação e dos comparativos. Novo `validar_extracao_siconfi.py`, que reúne as três etapas de validação (comparação estrutural, reconsulta dos vazios na API e reextração corretiva) antes de agregar, com guarda contra rodar a fase de API em paralelo com o extrator. Novo `comparar_versoes_siconfi.py`, parametrizado para comparar qualquer par de versões. Ambos passam a viver no projeto — antes eram scripts descartáveis, o que obrigava a reconstruí-los a cada rodada. |
+| 2026-09-26 | 0.6.1 | Os CSVs brutos históricos deixam de ser preservados (só a extração corrente fica em `DCAs/`). Para não perder a comparação estrutural da etapa 1, que dependia deles, `validar_extracao_siconfi.py` passa a gravar `Resumo_extracao (DD-MM-AA).csv` no histórico — a contagem de linhas por (ente, ano), ~680 KB contra ~1 GB — e a usa como baseline quando não há pasta bruta anterior. Verificado que a etapa 1 continua detectando pares zerados e quedas > 50% lendo só o resumo. |
