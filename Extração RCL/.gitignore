@@ -1,0 +1,10 @@
+# Progresso intermediário e logs (recriados a cada extração)
+_parcial/
+_parcial_teste/
+_log_rcl.txt
+
+# Histórico local das extrações anteriores (o histórico versionado fica nas tags do git)
+Dados Antigos/
+
+# Saídas de teste
+RCL_SICONFI_teste_*.xlsx
